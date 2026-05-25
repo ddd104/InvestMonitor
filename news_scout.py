@@ -10,6 +10,7 @@ import requests
 from dotenv import load_dotenv
 
 import db
+from agent_flow import trigger_agent_analysis
 from analyzer import analyze_article, load_universe_for_db
 from common import (
     CONFIG_PATH,
@@ -25,7 +26,6 @@ from common import (
     setup_logging,
     utc_now_iso,
 )
-from notifications import format_event_notification, send_notifications
 from scoring import score_event
 
 
@@ -229,17 +229,15 @@ def process_article(conn: Any, config: dict[str, Any], state: dict[str, Any], ar
     state.setdefault("event_hashes", {})[scored["event_hash"]] = utc_now_iso()
 
     priority = stored_event.get("priority", scored["priority"])
-    if priority == "high" and not db.has_alert(conn, event_id, "high", "immediate"):
-        message = format_event_notification(stored_event)
-        sent_channels = send_notifications(message, int(config.get("request_timeout_seconds", 15)))
-        if sent_channels:
-            db.record_alert(conn, event_id, "high", "immediate", ",".join(sent_channels), message)
-        LOGGER.info("高优先级事件：%s | %s", stored_event.get("event_type"), stored_event.get("title"))
-        return "high"
-
-    if priority == "medium":
-        LOGGER.info("中优先级事件已记录，等待汇总：%s", stored_event.get("title"))
-        return "medium"
+    if priority in {"high", "medium"}:
+        sent_channels = trigger_agent_analysis(conn, config, event_id, stored_event, "news_scout")
+        LOGGER.info(
+            "%s优先级事件已进入分析 Agent：%s | sent=%s",
+            "高" if priority == "high" else "中",
+            stored_event.get("title"),
+            sent_channels,
+        )
+        return str(priority)
 
     LOGGER.info("低优先级事件仅记录：%s", stored_event.get("title"))
     return "low"

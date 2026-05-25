@@ -10,6 +10,7 @@ import requests
 from dotenv import load_dotenv
 
 import db
+from agent_flow import trigger_agent_analysis
 from analyzer import analyze_article, load_universe_for_db
 from common import (
     CONFIG_PATH,
@@ -25,7 +26,6 @@ from common import (
     setup_logging,
     utc_now_iso,
 )
-from notifications import format_event_notification, send_notifications
 from scoring import score_event
 
 
@@ -173,14 +173,9 @@ def process_announcement(conn: Any, config: dict[str, Any], state: dict[str, Any
     state.setdefault("event_hashes", {})[scored["event_hash"]] = utc_now_iso()
 
     priority = stored_event.get("priority", scored["priority"])
-    if priority == "high" and not db.has_alert(conn, event_id, "high", "immediate"):
-        message = format_event_notification(stored_event)
-        sent_channels = send_notifications(message, int(config.get("request_timeout_seconds", 15)))
-        if sent_channels:
-            db.record_alert(conn, event_id, "high", "immediate", ",".join(sent_channels), message)
-        return "high"
-    if priority == "medium":
-        return "medium"
+    if priority in {"high", "medium"}:
+        trigger_agent_analysis(conn, config, event_id, stored_event, "announcements")
+        return str(priority)
     return "low"
 
 

@@ -5,15 +5,33 @@ import hmac
 import logging
 import os
 from datetime import datetime
+from datetime import timezone
 from typing import Any
 from urllib.parse import quote, urlencode
 
 import requests
 
-from common import DISCLAIMER, HTTP_HEADERS, clip_text, ensure_disclaimer, json_loads
+from common import DISCLAIMER, HTTP_HEADERS, clip_text, ensure_disclaimer, json_loads, load_state
 
 
 NO_CHANNELS_WARNED = False
+
+
+def notifications_are_paused() -> tuple[bool, str]:
+    state = load_state()
+    controller_state = state.get("telegram_controller", {})
+    paused_until = str(controller_state.get("paused_until") or "")
+    if not paused_until:
+        return False, ""
+    try:
+        dt = datetime.fromisoformat(paused_until)
+    except ValueError:
+        return False, ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if dt > datetime.now(timezone.utc):
+        return True, paused_until
+    return False, ""
 
 
 def env_list(name: str) -> list[str]:
@@ -126,6 +144,11 @@ def send_dingtalk(message: str, timeout: int) -> bool:
 
 def send_notifications(message: str, timeout: int = 15) -> list[str]:
     global NO_CHANNELS_WARNED
+
+    paused, paused_until = notifications_are_paused()
+    if paused:
+        logging.info("通知已暂停至 %s，跳过发送。%s", paused_until, DISCLAIMER)
+        return []
 
     channels = resolve_channels()
     if not channels:

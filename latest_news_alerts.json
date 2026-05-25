@@ -1,0 +1,44 @@
+{
+  "alerts": [
+    {
+      "event_id": 5,
+      "priority": "medium",
+      "title": "Morrisons planning to close 100 stores in next few months",
+      "source_module": "news_scout",
+      "status": "pending",
+      "queued_at": "2026-05-25T17:42:47+00:00"
+    },
+    {
+      "event_id": 4,
+      "priority": "medium",
+      "title": "SpaceX launches massive Starship V3 rocket on test flight",
+      "source_module": "news_scout",
+      "status": "pending",
+      "queued_at": "2026-05-25T17:42:21+00:00"
+    },
+    {
+      "event_id": 3,
+      "priority": "medium",
+      "title": "First Hong Kong astronaut launches into space onboard Chinese mission",
+      "source_module": "news_scout",
+      "status": "pending",
+      "queued_at": "2026-05-25T17:41:37+00:00"
+    },
+    {
+      "event_id": 2,
+      "priority": "medium",
+      "title": "Elon Musk has lost yet another legal battle. Why he'll still keep fighting",
+      "source_module": "news_scout",
+      "status": "pending",
+      "queued_at": "2026-05-25T17:41:12+00:00"
+    },
+    {
+      "event_id": 1,
+      "priority": "medium",
+      "title": "US groups urge investigation into child safety and spending on Roblox",
+      "source_module": "news_scout",
+      "status": "pending",
+      "queued_at": "2026-05-25T17:41:01+00:00"
+    }
+  ]
+}

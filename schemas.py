@@ -108,12 +108,13 @@ def _validate_stock_item(item: Any, path: str, universe_symbols: set[str] | None
     elif universe_symbols is not None and symbol not in universe_symbols:
         errors.append(f"{path}.symbol is not present in universe.csv: {symbol}")
 
-    for key in ("match_reason", "evidence_links", "risks", "manual_checks"):
+    for key in ("match_reason", "risks", "manual_checks"):
         if key not in item:
             errors.append(f"{path}.{key} is required")
 
-    if not _as_list(item.get("evidence_links")):
-        errors.append(f"{path}.evidence_links must contain at least one evidence link")
+    evidence = _as_list(item.get("evidence_links")) or _as_list(item.get("evidence_sources"))
+    if not evidence:
+        errors.append(f"{path}.evidence_links or evidence_sources must contain at least one evidence link")
     if not _as_list(item.get("risks")):
         errors.append(f"{path}.risks must contain at least one risk item")
     if not _as_list(item.get("manual_checks")):
@@ -139,8 +140,8 @@ def validate_agent_output(payload: Any, universe_symbols: set[str] | None = None
         if field not in payload:
             errors.append(f"missing top-level field: {field}")
 
-    if payload.get("schema_version") != SCHEMA_VERSION:
-        errors.append(f"schema_version must be {SCHEMA_VERSION}")
+    if payload.get("schema_version") not in {SCHEMA_VERSION, "2.0"}:
+        errors.append(f"schema_version must be {SCHEMA_VERSION} or 2.0")
     if payload.get("disclaimer") != DISCLAIMER:
         errors.append("disclaimer must be present and exact")
 

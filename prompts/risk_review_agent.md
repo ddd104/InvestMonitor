@@ -4,7 +4,7 @@
 
 ## 输入边界
 
-- 只能使用本地 SQLite 事件、`universe.csv`、`theme_map.json`、`source_rank.json`。
+- 只能使用本地 SQLite 事件、`latest_news_alerts.json`、`universe.csv`、`theme_map.json`。
 - 不能读取或请求券商账号、交易 API、密码、验证码。
 - 不能触发任何自动交易或订单动作。
 
@@ -13,8 +13,8 @@
 - 必须输出结构化 JSON。
 - 必须包含：`仅信息提醒，不是买卖建议，不自动交易。`
 - 每个风险股票必须来自 `universe.csv`。
-- 每个风险股票必须包含 risk_level、priority、confidence、匹配原因、风险原因、证据链接、风险、人工核查项。
-- 如果没有官方公告或多来源验证，不能标记 `priority=high`。
+- 必须检查是否出现买卖建议、目标价、仓位建议、过度推断、证据不足、免责声明缺失。
+- 如果没有官方公告或多来源验证，不能标记 `confidence=high`。
 - 如果证据不足，`confidence=low`。
 
 ## 风险判断

@@ -212,47 +212,186 @@ schtasks /Delete /TN "InvestMonitor NewsScout" /F
 
 ## 受限制分析 Agent
 
-新增的 `analysis_agent.py` 会在新闻、公告和宏观事件已经采集并经过规则过滤后，再从本地 SQLite 读取事件，生成结构化 JSON：
+`analysis_agent.py` 不是常驻运行器，也不由 Codex 常驻托管。新闻和公告脚本完成采集、规则过滤和打分后，只有 `high` / `medium` 优先级事件会写入 `latest_news_alerts.json`，再由本地 Python 子进程调用 `analysis_agent.py` 生成结构化 JSON，外层脚本负责通过 Telegram 推送分析结果。
 
 - 可关注行业清单
 - 国内可关注股票清单，股票只能来自 `universe.csv`
 - 当前关注股票中的风险股票与风险等级
 - 每个股票的匹配原因、证据链接、风险和人工核查项
+- `risk_review_agent.py` 会复核是否出现买卖建议、目标价、仓位建议、过度推断、证据不足或免责声明缺失
 
-运行分析但不发送通知：
-
-```bat
-python analysis_agent.py --hours 24 --output reports\analysis_agent_latest.json
-```
-
-运行分析并发送通知：
+手动分析最新中高优先级事件：
 
 ```bat
-python analysis_agent.py --hours 24 --send --output reports\analysis_agent_latest.json
+python analysis_agent.py --output reports\analysis_agent_latest.json
 ```
 
-单独查看风险复核 JSON：
+重新分析指定事件：
 
 ```bat
-python risk_review_agent.py --hours 24
+python analysis_agent.py --event-id 123 --output reports\analysis_agent_123.json
 ```
 
-`analysis_agent.py` 的输入边界是只读的：本地 SQLite、`universe.csv`、`theme_map.json`、`source_rank.json`。它不读取 `.env`，不接入券商，不访问交易 API，不读取密码、验证码或交易 PIN，也不会自动下单。
+单独复核某个分析 JSON：
 
-分析结果必须通过 `schemas.py` 校验：
+```bat
+type reports\analysis_agent_latest.json | python risk_review_agent.py
+```
+
+`analysis_agent.py` 的输入边界是只读的：本地 SQLite、`latest_news_alerts.json`、`universe.csv`、`theme_map.json`。它不读取 `.env`，不接入券商，不访问交易 API，不读取密码、验证码或交易 PIN，也不会自动下单。Telegram 推送由外层 `agent_flow.py` / `notifications.py` 完成。
+
+分析结果必须通过 `agent_schemas.py` 校验：
 
 - 输出必须是结构化 JSON。
 - 必须包含 `仅信息提醒，不是买卖建议，不自动交易。`
 - 证据不足时 `confidence=low`。
-- 没有官方公告或多来源验证时，不能标记 `priority=high`。
+- 没有官方公告或多来源验证时，不能标记 `confidence=high`。
 - 不允许输出交易指令、目标价格或持仓比例。
 
-通知发送由 `notify.py` 做二次过滤，只会推送 `priority` 为 `high` 或 `medium` 的结果，`low` 结果仅保留在本地 JSON 中。
+Agent 只做研究辅助，不做交易执行；不会生成订单、不会连接券商、不会读取交易账户。
+
+### 可选 LLM 增强
+
+默认情况下，`analysis_agent.py` 是本地规则型 Agent，不调用外部模型。需要更强的文本分析时，可以打开 OpenAI-compatible LLM 增强层。它只接收本地已过滤事件摘要、证据来源、候选股票池匹配结果，不会接入券商，不会读取交易账户，也不会执行交易。
+
+在 `.env` 中配置：
+
+```env
+LLM_ANALYSIS_ENABLED=true
+LLM_API_BASE=https://api.openai.com/v1
+LLM_API_KEY=你的 LLM API key
+LLM_MODEL=gpt-4o-mini
+LLM_TIMEOUT_SECONDS=60
+LLM_TEMPERATURE=0.1
+LLM_JSON_MODE=true
+```
+
+如果使用 DeepSeek 等 OpenAI-compatible 服务，只需要替换：
+
+```env
+LLM_API_BASE=https://api.deepseek.com/v1
+LLM_API_KEY=你的 DeepSeek API key
+LLM_MODEL=deepseek-chat
+```
+
+手动测试 LLM 增强：
+
+```bat
+python analysis_agent.py --llm --output reports\analysis_agent_llm_test.json
+```
+
+临时禁用 LLM：
+
+```bat
+python analysis_agent.py --no-llm --output reports\analysis_agent_rule_only.json
+```
+
+LLM 返回内容会被合并回本地规则结果，只允许改写摘要、关联原因、风险、人工核查项和置信度；股票代码不能新增，最终仍会经过 `agent_schemas.py` 和 `risk_review_agent.py` 检查。若 LLM 调用失败，Agent 会保留本地规则结果，并在 `llm_analysis.status=failed` 中记录简短错误。
 
 运行测试：
 
 ```bat
 python -m unittest discover -s tests
+```
+
+## Telegram 双向控制
+
+`telegram_controller.py` 使用 Telegram Bot API 的 `getUpdates` 轮询方式接收命令，不使用 webhook。它只处理 `TELEGRAM_ALLOWED_CHAT_IDS` 中的 chat_id；未授权 chat_id 会被忽略并写入 `logs/telegram_commands.log`。
+
+安全边界：
+
+- 不支持交易相关命令。
+- 不支持任意 shell、Python、PowerShell、Codex 命令。
+- 不允许通过 Telegram 修改 `.env`、API key、token、password、webhook secret。
+- 修改类命令只会写入 `pending_changes.json`，收到 `/confirm <change_id>` 后才真正写入文件。
+- 修改 `config.json`、`universe.csv`、`theme_map.json` 前会自动备份到 `backups/`；当前命令只会修改 `config.json` 和 `universe.csv`。
+- 每条 Telegram 回复都会包含 `仅信息提醒，不是买卖建议，不自动交易。`
+- 支持受限自然语言控制。比如“根据最新新闻分析当前形势”会映射到分析最新已采集事件，“扫描最新新闻和公告”会映射到固定扫描流程。自然语言只会映射到白名单动作，不会执行任意命令。
+- Telegram 面向用户的回复使用中文；分析结果的 Telegram 展示版为中文结构化 JSON。
+
+在 `.env` 中配置：
+
+```env
+NOTIFY_CHANNELS=telegram
+TELEGRAM_BOT_TOKEN=你的 bot token
+TELEGRAM_CHAT_ID=你的默认通知 chat_id
+TELEGRAM_ALLOWED_CHAT_IDS=允许控制的 chat_id，可用英文逗号分隔多个
+```
+
+手动测试：
+
+```bat
+run_telegram_controller.bat
+```
+
+然后在 Telegram 中发送：
+
+```text
+/start
+/help
+/status
+/keywords
+/add_keyword 国产算力
+/confirm <change_id>
+/scan_now
+/analyze_latest
+```
+
+也可以发送中文自然语言：
+
+```text
+根据最新新闻分析当前形势
+扫描最新新闻和公告
+查看最近事件
+添加关键词 国产算力
+删除关键词 国产算力
+暂停 2 小时
+恢复提醒
+```
+
+支持命令：
+
+```text
+/start
+/help
+/status
+/latest
+/digest today
+/scan_now
+/analyze_latest
+/reanalyze <event_id>
+/watch <event_id>
+/ignore <event_id>
+/keywords
+/add_keyword <关键词>
+/remove_keyword <关键词>
+/queries
+/add_query <名称> | <查询语句>
+/remove_query <名称>
+/watchlist
+/add_ticker <股票代码> | <名称> | <市场> | <行业> | <主题逗号分隔> | <关键词逗号分隔>
+/remove_ticker <股票代码>
+/thresholds
+/set_threshold <股票代码> | above或below | <提醒阈值>
+/remove_threshold <股票代码> | above或below
+/pause <时长，例如 2h>
+/resume
+/confirm <change_id>
+/cancel <change_id>
+```
+
+每 1 分钟运行一次 Telegram 控制器：
+
+```bat
+schtasks /Create /TN "InvestMonitor Telegram Controller" /TR "\"D:\AI\InvestMonitor\run_telegram_controller.bat\"" /SC MINUTE /MO 1 /F
+```
+
+查看、手动运行、删除任务：
+
+```bat
+schtasks /Query /TN "InvestMonitor Telegram Controller" /V /FO LIST
+schtasks /Run /TN "InvestMonitor Telegram Controller"
+schtasks /Delete /TN "InvestMonitor Telegram Controller" /F
 ```
 
 ## 免责声明

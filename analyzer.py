@@ -92,22 +92,30 @@ def load_universe(path_value: str | None) -> list[dict[str, Any]]:
     if not path.exists():
         return []
 
-    tickers: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8-sig", newline="") as file:
-        reader = csv.DictReader(file)
-        for row in reader:
-            tickers.append(
-                {
-                    "symbol": row.get("symbol", "").strip(),
-                    "name": row.get("name", "").strip(),
-                    "exchange": row.get("exchange", "").strip(),
-                    "industry": row.get("industry", "").strip(),
-                    "theme": row.get("theme", "").strip(),
-                    "aliases": split_multi(row.get("aliases", "")),
-                    "keywords": split_multi(row.get("keywords", "")),
-                }
-            )
-    return tickers
+    last_error: UnicodeDecodeError | None = None
+    for encoding in ("utf-8-sig", "gb18030"):
+        tickers: list[dict[str, Any]] = []
+        try:
+            with path.open("r", encoding=encoding, newline="") as file:
+                reader = csv.DictReader(file)
+                for row in reader:
+                    tickers.append(
+                        {
+                            "symbol": row.get("symbol", "").strip(),
+                            "name": row.get("name", "").strip(),
+                            "exchange": row.get("exchange", "").strip(),
+                            "industry": row.get("industry", "").strip(),
+                            "theme": row.get("theme", "").strip(),
+                            "aliases": split_multi(row.get("aliases", "")),
+                            "keywords": split_multi(row.get("keywords", "")),
+                        }
+                    )
+            return tickers
+        except UnicodeDecodeError as exc:
+            last_error = exc
+    if last_error:
+        raise last_error
+    return []
 
 
 def merged_event_keywords(config: dict[str, Any]) -> dict[str, list[str]]:

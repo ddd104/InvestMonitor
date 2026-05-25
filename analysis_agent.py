@@ -6,73 +6,44 @@ import json
 import logging
 import sqlite3
 import sys
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from dotenv import load_dotenv
+
+from agent_schemas import (
+    PUSH_PRIORITIES,
+    SCHEMA_VERSION,
+    assert_valid_analysis_payload,
+    sanitize_payload,
+)
 from common import DB_PATH, DISCLAIMER, ROOT_DIR, json_loads, normalize_space, utc_now_iso
-from risk_review_agent import build_risk_review
-from schemas import SCHEMA_VERSION, assert_valid_agent_output, collect_pushable_items, sanitize_trading_language
+from llm_client import LLMClientError, chat_json, load_llm_config
+from risk_review_agent import review_payload
 
 
 LOGGER = logging.getLogger("analysis_agent")
-
-DOMESTIC_EXCHANGES = {
-    "SSE",
-    "SHSE",
-    "SZSE",
-    "BSE",
-    "BJSE",
-    "STAR",
-    "上交所",
-    "深交所",
-    "北交所",
-    "科创板",
-    "创业板",
-    "A股",
-    "A-SHARE",
-}
-
-DEFAULT_SOURCE_RANK: dict[str, Any] = {
-    "default_rank": 55,
-    "official_domains": [
-        "cninfo.com.cn",
-        "sse.com.cn",
-        "szse.cn",
-        "bse.cn",
-        "hkexnews.hk",
-        "sec.gov",
-    ],
-    "trusted_domains": {
-        "reuters.com": 90,
-        "apnews.com": 86,
-        "bbc.co.uk": 82,
-        "bloomberg.com": 88,
-        "wsj.com": 86,
-        "ft.com": 86,
-    },
-}
-
-EVENT_THEME_FALLBACKS: dict[str, list[str]] = {
-    "export_control": ["semiconductor_equipment", "ai_infrastructure"],
-    "technology_breakthrough": ["ai_infrastructure", "software_platforms"],
-    "supply_chain_shortage": ["supply_chain"],
-    "energy_shock": ["energy"],
-    "defense_contract": ["defense"],
-}
+LATEST_ALERTS_PATH = ROOT_DIR / "latest_news_alerts.json"
+OFFICIAL_DOMAINS = ("cninfo.com.cn", "sse.com.cn", "szse.cn", "bse.cn", "hkexnews.hk", "sec.gov")
+OFFICIAL_SOURCE_KEYWORDS = ("公告", "交易所", "巨潮", "披露", "SEC", "HKEX")
+DOMESTIC_EXCHANGES = {"SSE", "SHSE", "SZSE", "BSE", "BJSE", "STAR", "上交所", "深交所", "北交所", "科创板", "创业板", "A股", "A-SHARE"}
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="受限制的本地分析 Agent，输出结构化 JSON")
-    parser.add_argument("--db", default=str(DB_PATH), help="只读 SQLite 路径")
-    parser.add_argument("--universe", default=str(ROOT_DIR / "universe.csv"), help="只读股票池 CSV")
-    parser.add_argument("--theme-map", default=str(ROOT_DIR / "theme_map.json"), help="只读主题映射 JSON")
-    parser.add_argument("--source-rank", default=str(ROOT_DIR / "source_rank.json"), help="只读来源评级 JSON")
-    parser.add_argument("--hours", type=int, default=24, help="回看最近 N 小时事件")
-    parser.add_argument("--limit", type=int, default=200, help="最多读取事件数")
-    parser.add_argument("--output", default="", help="可选：把 JSON 结果写入指定文件")
-    parser.add_argument("--send", action="store_true", help="发送 high/medium priority 的 JSON 摘要")
+    parser = argparse.ArgumentParser(description="受限制的本地分析 Agent，只输出 JSON，不执行交易。")
+    parser.add_argument("--db", default=str(DB_PATH))
+    parser.add_argument("--alerts", default=str(LATEST_ALERTS_PATH))
+    parser.add_argument("--universe", default=str(ROOT_DIR / "universe.csv"))
+    parser.add_argument("--theme-map", default=str(ROOT_DIR / "theme_map.json"))
+    parser.add_argument("--event-id", type=int, default=None)
+    parser.add_argument("--hours", type=int, default=24)
+    parser.add_argument("--limit", type=int, default=50)
+    parser.add_argument("--output", default="")
+    parser.add_argument("--llm", action="store_true", help="本次运行强制启用 LLM 增强分析")
+    parser.add_argument("--no-llm", action="store_true", help="本次运行禁用 LLM 增强分析")
+    parser.add_argument("--source-rank", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--send", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -81,19 +52,24 @@ def load_json_object(path: str | Path, default: dict[str, Any]) -> dict[str, Any
     if not resolved.exists():
         return dict(default)
     try:
-        with resolved.open("r", encoding="utf-8") as file:
-            data = json.load(file)
-    except (OSError, json.JSONDecodeError) as exc:
-        LOGGER.warning("无法读取 JSON：%s (%s)", resolved, exc.__class__.__name__)
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
         return dict(default)
     return data if isinstance(data, dict) else dict(default)
 
 
 def split_multi(value: str) -> list[str]:
     items = [value or ""]
-    for separator in (";", "|", "，", ","):
+    for separator in (";", "|", ",", "，"):
         items = [part for item in items for part in item.split(separator)]
     return [item.strip() for item in items if item.strip()]
+
+
+def is_domestic_ticker(symbol: str, exchange: str) -> bool:
+    if exchange.strip().upper() in DOMESTIC_EXCHANGES:
+        return True
+    compact = symbol.split(".", 1)[0]
+    return compact.isdigit() and len(compact) == 6
 
 
 def load_universe(path: str | Path) -> dict[str, dict[str, Any]]:
@@ -101,9 +77,9 @@ def load_universe(path: str | Path) -> dict[str, dict[str, Any]]:
     if not resolved.exists():
         return {}
 
-    tickers: dict[str, dict[str, Any]] = {}
     last_error: UnicodeDecodeError | None = None
     for encoding in ("utf-8-sig", "gb18030"):
+        tickers: dict[str, dict[str, Any]] = {}
         try:
             with resolved.open("r", encoding=encoding, newline="") as file:
                 reader = csv.DictReader(file)
@@ -112,7 +88,7 @@ def load_universe(path: str | Path) -> dict[str, dict[str, Any]]:
                     if not symbol:
                         continue
                     exchange = str(row.get("exchange", "")).strip()
-                    ticker = {
+                    tickers[symbol] = {
                         "symbol": symbol,
                         "name": str(row.get("name", "")).strip(),
                         "exchange": exchange,
@@ -123,41 +99,21 @@ def load_universe(path: str | Path) -> dict[str, dict[str, Any]]:
                         "keywords": split_multi(str(row.get("keywords", ""))),
                         "is_domestic": is_domestic_ticker(symbol, exchange),
                     }
-                    tickers[symbol] = ticker
             return tickers
         except UnicodeDecodeError as exc:
             last_error = exc
-            tickers.clear()
     if last_error:
         raise last_error
-    return tickers
-
-
-def is_domestic_ticker(symbol: str, exchange: str) -> bool:
-    exchange_folded = exchange.strip().upper()
-    if exchange_folded in DOMESTIC_EXCHANGES:
-        return True
-    compact_symbol = symbol.split(".")[0]
-    return compact_symbol.isdigit() and len(compact_symbol) == 6
+    return {}
 
 
 def connect_readonly(db_path: str | Path) -> sqlite3.Connection | None:
     resolved = Path(db_path)
     if not resolved.exists():
-        LOGGER.warning("SQLite 不存在：%s", resolved)
         return None
-    uri = resolved.resolve().as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(resolved.resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
-
-
-def sqlite_table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    row = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -175,15 +131,48 @@ def parse_json_list(value: Any) -> list[Any]:
     return []
 
 
-def fetch_recent_events(conn: sqlite3.Connection, hours: int, limit: int) -> list[dict[str, Any]]:
-    if not sqlite_table_exists(conn, "events"):
-        return []
+def load_latest_alerts(path: str | Path) -> dict[str, Any]:
+    data = load_json_object(path, {"alerts": []})
+    if not isinstance(data.get("alerts"), list):
+        data["alerts"] = []
+    return data
 
+
+def candidate_event_ids(alerts: dict[str, Any], event_id: int | None, limit: int) -> list[int]:
+    if event_id is not None:
+        return [event_id]
+    ids: list[int] = []
+    for alert in alerts.get("alerts", []):
+        if not isinstance(alert, dict):
+            continue
+        if str(alert.get("priority", "")).casefold() not in PUSH_PRIORITIES:
+            continue
+        if str(alert.get("status", "")).casefold() == "ignored":
+            continue
+        value = alert.get("event_id")
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed not in ids:
+            ids.append(parsed)
+        if len(ids) >= limit:
+            break
+    return ids
+
+
+def fetch_event(conn: sqlite3.Connection, event_id: int) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+    return row_to_dict(row)
+
+
+def fetch_recent_priority_events(conn: sqlite3.Connection, hours: int, limit: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
         SELECT *
         FROM events
-        WHERE datetime(last_seen_at) >= datetime('now', ?)
+        WHERE priority IN ('high', 'medium')
+          AND datetime(last_seen_at) >= datetime('now', ?)
           AND COALESCE(status, 'open') != 'closed'
         ORDER BY score DESC, last_seen_at DESC
         LIMIT ?
@@ -193,199 +182,107 @@ def fetch_recent_events(conn: sqlite3.Connection, hours: int, limit: int) -> lis
     return [row_to_dict(row) or {} for row in rows]
 
 
-def fetch_articles_for_event(conn: sqlite3.Connection, event: dict[str, Any]) -> list[dict[str, Any]]:
-    if not sqlite_table_exists(conn, "articles"):
-        return []
-
+def fetch_articles(conn: sqlite3.Connection, event: dict[str, Any]) -> list[dict[str, Any]]:
     article_ids = [int(item) for item in parse_json_list(event.get("article_ids")) if str(item).isdigit()]
     if not article_ids:
         return []
     placeholders = ",".join("?" for _ in article_ids[:30])
-    rows = conn.execute(
-        f"SELECT * FROM articles WHERE id IN ({placeholders}) ORDER BY published_at DESC",
-        article_ids[:30],
-    ).fetchall()
+    rows = conn.execute(f"SELECT * FROM articles WHERE id IN ({placeholders})", article_ids[:30]).fetchall()
     return [row_to_dict(row) or {} for row in rows]
 
 
 def domain_from_url(url: str) -> str:
-    parsed = urlparse(url)
-    return parsed.netloc.casefold()
+    return urlparse(url).netloc.casefold()
 
 
-def domain_matches(domain: str, pattern: str) -> bool:
-    domain = domain.casefold()
-    pattern = pattern.casefold()
-    return domain == pattern or domain.endswith("." + pattern) or pattern in domain
-
-
-def link_is_official(url: str, source: str, article_type: str, source_rank: dict[str, Any]) -> bool:
+def is_official_evidence(url: str, source: str, article_type: str) -> bool:
     domain = domain_from_url(url)
-    official_domains = [str(item) for item in source_rank.get("official_domains", [])]
-    official_sources = [str(item).casefold() for item in source_rank.get("official_sources", [])]
-    if domain and any(domain_matches(domain, pattern) for pattern in official_domains):
+    if any(domain == official or domain.endswith("." + official) or official in domain for official in OFFICIAL_DOMAINS):
         return True
-    source_folded = source.casefold()
-    if source_folded and any(item in source_folded for item in official_sources):
+    if article_type == "announcement":
         return True
-    return article_type == "official_announcement"
+    return any(keyword.casefold() in source.casefold() for keyword in OFFICIAL_SOURCE_KEYWORDS)
 
 
-def source_rank_score(url: str, source: str, source_rank: dict[str, Any]) -> float:
-    domain = domain_from_url(url)
-    trusted = source_rank.get("trusted_domains", {})
-    if isinstance(trusted, dict):
-        for pattern, score in trusted.items():
-            if domain_matches(domain, str(pattern)) or str(pattern).casefold() in source.casefold():
-                try:
-                    return float(score)
-                except (TypeError, ValueError):
-                    return float(source_rank.get("default_rank", 55))
-    if link_is_official(url, source, "", source_rank):
-        return 95.0
-    return float(source_rank.get("default_rank", 55))
+def evidence_for_event(conn: sqlite3.Connection, event: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, bool]:
+    sources: list[dict[str, Any]] = []
+    for url in parse_json_list(event.get("source_urls")):
+        source = str(event.get("source") or "")
+        sources.append(
+            {
+                "url": str(url),
+                "source": source,
+                "title": str(event.get("title") or ""),
+                "is_official": is_official_evidence(str(url), source, ""),
+            }
+        )
+    for article in fetch_articles(conn, event):
+        url = str(article.get("url") or "")
+        source = str(article.get("source") or event.get("source") or "")
+        article_type = str(article.get("article_type") or "")
+        if not url:
+            continue
+        sources.append(
+            {
+                "url": url,
+                "source": source,
+                "title": str(article.get("title") or event.get("title") or ""),
+                "is_official": is_official_evidence(url, source, article_type),
+            }
+        )
+    if not sources:
+        sources.append({"url": f"sqlite://events/{event.get('id')}", "source": "local_sqlite", "title": str(event.get("title") or ""), "is_official": False})
+
+    deduped: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for item in sources:
+        url = str(item.get("url") or "")
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        deduped.append(item)
+
+    domains = {domain_from_url(str(item.get("url") or "")) for item in deduped}
+    domains.discard("")
+    source_names = {str(item.get("source") or "").casefold() for item in deduped if item.get("source")}
+    has_multi_source = len(domains) >= 2 or len(source_names) >= 2 or int(event.get("article_count") or 0) >= 2
+    has_official = any(bool(item.get("is_official")) for item in deduped)
+    return deduped, has_official, has_multi_source
 
 
 def event_themes(event: dict[str, Any], theme_map: dict[str, Any]) -> list[str]:
     themes: list[str] = []
-    event_defs = theme_map.get("events", {}) if isinstance(theme_map, dict) else {}
+    event_defs = theme_map.get("events", {}) if isinstance(theme_map.get("events"), dict) else {}
     item = event_defs.get(str(event.get("event_type") or ""), {})
     if isinstance(item, dict):
         themes.extend(str(value) for value in item.get("themes", []) if value)
-    themes.extend(EVENT_THEME_FALLBACKS.get(str(event.get("event_type") or ""), []))
     return list(dict.fromkeys(themes))
 
 
-def normalize_event(
-    conn: sqlite3.Connection,
-    event: dict[str, Any],
-    theme_map: dict[str, Any],
-    source_rank: dict[str, Any],
-) -> dict[str, Any]:
-    articles = fetch_articles_for_event(conn, event)
-    source_urls = [str(item) for item in parse_json_list(event.get("source_urls")) if item]
-    evidence_links: list[dict[str, Any]] = []
-
-    for url in source_urls:
-        evidence_links.append(
-            {
-                "url": url,
-                "source": str(event.get("source") or ""),
-                "title": str(event.get("title") or ""),
-                "published_at": str(event.get("published_at") or ""),
-                "article_type": "",
-                "is_official": link_is_official(url, str(event.get("source") or ""), "", source_rank),
-            }
-        )
-
-    for article in articles:
-        url = str(article.get("url") or "")
-        if not url:
-            continue
-        evidence_links.append(
-            {
-                "url": url,
-                "source": str(article.get("source") or event.get("source") or ""),
-                "title": str(article.get("title") or event.get("title") or ""),
-                "published_at": str(article.get("published_at") or ""),
-                "article_type": str(article.get("article_type") or ""),
-                "is_official": link_is_official(
-                    url,
-                    str(article.get("source") or ""),
-                    str(article.get("article_type") or ""),
-                    source_rank,
-                ),
-            }
-        )
-
-    if not evidence_links:
-        evidence_links.append(
-            {
-                "url": f"sqlite://events/{event.get('id')}",
-                "source": "local_sqlite",
-                "title": str(event.get("title") or ""),
-                "published_at": str(event.get("published_at") or event.get("last_seen_at") or ""),
-                "article_type": "local_event",
-                "is_official": False,
-            }
-        )
-
-    deduped_links: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
-    for link in evidence_links:
-        url = str(link.get("url") or "")
-        if not url or url in seen_urls:
-            continue
-        seen_urls.add(url)
-        deduped_links.append(link)
-
-    domains = {domain_from_url(str(link.get("url") or "")) for link in deduped_links}
-    domains.discard("")
-    sources = {str(link.get("source") or "").casefold() for link in deduped_links if link.get("source")}
-    has_multi_source = len(domains) >= 2 or len(sources) >= 2 or int(event.get("article_count") or 0) >= 2
-    has_official = any(bool(link.get("is_official")) for link in deduped_links)
-    best_source_rank = max(
-        (
-            source_rank_score(str(link.get("url") or ""), str(link.get("source") or ""), source_rank)
-            for link in deduped_links
-        ),
-        default=float(source_rank.get("default_rank", 55)),
-    )
-
-    return {
-        **event,
-        "source_urls": source_urls,
-        "related_industries": [str(item) for item in parse_json_list(event.get("related_industries")) if item],
-        "related_tickers": [item for item in parse_json_list(event.get("related_tickers")) if isinstance(item, dict)],
-        "related_themes": event_themes(event, theme_map),
-        "evidence_links": deduped_links,
-        "has_multi_source": has_multi_source,
-        "has_official_announcement": has_official,
-        "best_source_rank": best_source_rank,
-        "score": float(event.get("score") or 0),
-    }
+def event_industries(event: dict[str, Any], theme_map: dict[str, Any]) -> list[str]:
+    industries = [str(item) for item in parse_json_list(event.get("related_industries")) if item]
+    event_defs = theme_map.get("events", {}) if isinstance(theme_map.get("events"), dict) else {}
+    item = event_defs.get(str(event.get("event_type") or ""), {})
+    if isinstance(item, dict):
+        industries.extend(str(value) for value in item.get("industries", []) if value)
+    return list(dict.fromkeys(industries))
 
 
-def priority_from_score(score: float, verified: bool) -> str:
-    if score >= 75 and verified:
-        return "high"
-    if score >= 45:
-        return "medium"
-    return "low"
+def risk_hints(event: dict[str, Any], theme_map: dict[str, Any], themes: list[str]) -> list[str]:
+    risks = [str(event.get("risks") or "")] if event.get("risks") else []
+    event_defs = theme_map.get("events", {}) if isinstance(theme_map.get("events"), dict) else {}
+    event_item = event_defs.get(str(event.get("event_type") or ""), {})
+    if isinstance(event_item, dict) and event_item.get("risk"):
+        risks.append(str(event_item["risk"]))
+    theme_defs = theme_map.get("themes", {}) if isinstance(theme_map.get("themes"), dict) else {}
+    for theme in themes:
+        item = theme_defs.get(theme, {})
+        if isinstance(item, dict) and item.get("risk"):
+            risks.append(str(item["risk"]))
+    return unique(risks, default="事件影响方向和持续时间仍需人工核查。", limit=5)
 
 
-def confidence_from_evidence(verified: bool, evidence_count: int, event_count: int, source_rank: float) -> str:
-    if not verified or evidence_count == 0:
-        return "low"
-    if event_count >= 2 and source_rank >= 85:
-        return "high"
-    return "medium"
-
-
-def recommendation_level(priority: str) -> str:
-    return {
-        "high": "watch_high",
-        "medium": "watch_medium",
-        "low": "watch_low",
-    }.get(priority, "watch_low")
-
-
-def merge_evidence(events: list[dict[str, Any]], limit: int = 8) -> list[dict[str, Any]]:
-    links: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for event in events:
-        for link in event.get("evidence_links", []):
-            url = str(link.get("url") or "")
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            links.append(link)
-            if len(links) >= limit:
-                return links
-    return links
-
-
-def unique_text(values: list[str], default: str | None = None, limit: int = 8) -> list[str]:
+def unique(values: list[str], default: str | None = None, limit: int = 8) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
     for value in values:
@@ -401,262 +298,371 @@ def unique_text(values: list[str], default: str | None = None, limit: int = 8) -
     return result
 
 
-def theme_risks(theme_map: dict[str, Any], event_types: set[str], themes: set[str]) -> list[str]:
-    risks: list[str] = []
-    events = theme_map.get("events", {}) if isinstance(theme_map, dict) else {}
-    for event_type in event_types:
-        item = events.get(event_type, {})
-        if isinstance(item, dict) and item.get("risk"):
-            risks.append(str(item["risk"]))
-
-    theme_defs = theme_map.get("themes", {}) if isinstance(theme_map, dict) else {}
-    for theme in themes:
-        item = theme_defs.get(theme, {})
-        if isinstance(item, dict) and item.get("risk"):
-            risks.append(str(item["risk"]))
-    return unique_text(risks, limit=6)
-
-
-def build_industry_items(events: list[dict[str, Any]], theme_map: dict[str, Any]) -> list[dict[str, Any]]:
-    contexts: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for event in events:
-        for industry in event.get("related_industries", []):
-            contexts[str(industry)].append(event)
-
-    items: list[dict[str, Any]] = []
-    for industry, related_events in contexts.items():
-        verified = any(event["has_official_announcement"] or event["has_multi_source"] for event in related_events)
-        max_score = max((event["score"] for event in related_events), default=0.0)
-        source_score = max((event["best_source_rank"] for event in related_events), default=0.0)
-        priority = priority_from_score(max_score, verified)
-        event_types = {str(event.get("event_type") or "") for event in related_events}
-        themes = {theme for event in related_events for theme in event.get("related_themes", [])}
-        items.append(
-            {
-                "industry": industry,
-                "priority": priority,
-                "confidence": confidence_from_evidence(verified, len(merge_evidence(related_events)), len(related_events), source_score),
-                "reason": "；".join(unique_text([str(event.get("trigger_reason") or event.get("title") or "") for event in related_events], limit=3)),
-                "matched_event_ids": [event.get("id") for event in related_events if event.get("id") is not None],
-                "evidence_links": merge_evidence(related_events),
-                "risks": unique_text(
-                    [str(event.get("risks") or "") for event in related_events] + theme_risks(theme_map, event_types, themes),
-                    default="行业影响方向仍需结合后续披露和多来源验证。",
-                    limit=6,
-                ),
-                "manual_checks": [
-                    "核对是否已有官方公告、监管披露或权威来源更新。",
-                    "核对事件影响的是需求、供给、成本还是估值预期。",
-                    "核对同一行业内公司受影响程度是否存在差异。",
-                ],
-                "verification": {
-                    "has_official_announcement": any(bool(event["has_official_announcement"]) for event in related_events),
-                    "has_multi_source": any(bool(event["has_multi_source"]) for event in related_events),
-                },
-            }
-        )
-
-    priority_order = {"high": 0, "medium": 1, "low": 2}
-    items.sort(key=lambda item: (priority_order.get(item["priority"], 9), -len(item["matched_event_ids"]), item["industry"]))
-    return items
-
-
-def ticker_matches_event(ticker: dict[str, Any], event: dict[str, Any]) -> tuple[bool, str]:
-    event_symbols = {str(item.get("symbol") or "") for item in event.get("related_tickers", [])}
+def ticker_match_reason(ticker: dict[str, Any], event: dict[str, Any], industries: list[str], themes: list[str]) -> str:
+    event_symbols = {str(item.get("symbol") or "") for item in parse_json_list(event.get("related_tickers")) if isinstance(item, dict)}
     if ticker["symbol"] in event_symbols:
-        return True, "事件文本或规则过滤结果直接映射到该股票。"
-
-    event_industries = {str(item).casefold() for item in event.get("related_industries", [])}
-    if ticker.get("industry", "").casefold() in event_industries:
-        return True, "股票所属行业与事件影响行业匹配。"
-
-    event_themes = {str(item).casefold() for item in event.get("related_themes", [])}
-    ticker_themes = {str(item).casefold() for item in ticker.get("themes", [])}
-    if ticker_themes & event_themes:
-        return True, "股票主题标签与事件主题映射匹配。"
-
-    return False, ""
+        return "事件规则过滤结果直接关联到该股票。"
+    if ticker.get("industry", "").casefold() in {item.casefold() for item in industries}:
+        return "股票所属行业与事件影响行业匹配。"
+    if {item.casefold() for item in ticker.get("themes", [])} & {item.casefold() for item in themes}:
+        return "股票主题标签与事件主题映射匹配。"
+    terms = [ticker.get("symbol", ""), ticker.get("name", ""), *ticker.get("aliases", []), *ticker.get("keywords", [])]
+    text = " ".join(str(event.get(field, "")) for field in ("title", "summary", "trigger_reason")).casefold()
+    if any(term and str(term).casefold() in text for term in terms):
+        return "事件文本命中股票代码、名称、别名或关键词。"
+    return ""
 
 
-def build_stock_items(
-    events: list[dict[str, Any]],
-    universe: dict[str, dict[str, Any]],
-    theme_map: dict[str, Any],
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    stock_contexts: dict[str, dict[str, Any]] = {}
-
-    for ticker in universe.values():
-        if not ticker.get("is_domestic"):
-            continue
-
-        matched_events: list[dict[str, Any]] = []
-        reasons: list[str] = []
-        for event in events:
-            matched, reason = ticker_matches_event(ticker, event)
-            if matched:
-                matched_events.append(event)
-                reasons.append(reason)
-
-        if not matched_events:
-            continue
-
-        verified = any(event["has_official_announcement"] or event["has_multi_source"] for event in matched_events)
-        max_score = max((event["score"] for event in matched_events), default=0.0)
-        source_score = max((event["best_source_rank"] for event in matched_events), default=0.0)
-        priority = priority_from_score(max_score, verified)
-        event_types = {str(event.get("event_type") or "") for event in matched_events}
-        themes = set(ticker.get("themes", [])) | {theme for event in matched_events for theme in event.get("related_themes", [])}
-        match_reason = "；".join(unique_text(reasons, default="股票池规则映射命中。", limit=3))
-
-        item = {
-            "symbol": ticker["symbol"],
-            "name": ticker.get("name", ""),
-            "exchange": ticker.get("exchange", ""),
-            "industry": ticker.get("industry", ""),
-            "priority": priority,
-            "recommendation_level": recommendation_level(priority),
-            "confidence": confidence_from_evidence(verified, len(merge_evidence(matched_events)), len(matched_events), source_score),
-            "match_reason": match_reason,
-            "matched_event_ids": [event.get("id") for event in matched_events if event.get("id") is not None],
-            "evidence_links": merge_evidence(matched_events),
-            "risks": unique_text(
-                [str(event.get("risks") or "") for event in matched_events] + theme_risks(theme_map, event_types, themes),
-                default="证据仍需人工核查，不能据此形成交易动作。",
-                limit=6,
-            ),
-            "manual_checks": [
-                "核对该公司是否直接出现在公告、新闻正文或权威来源中。",
-                "核对主营业务、客户结构、供应链与事件主题是否确有关系。",
-                "核对是否已有官方公告或两家以上独立来源交叉验证。",
-            ],
-            "verification": {
-                "has_official_announcement": any(bool(event["has_official_announcement"]) for event in matched_events),
-                "has_multi_source": any(bool(event["has_multi_source"]) for event in matched_events),
-            },
-        }
-        stock_contexts[ticker["symbol"]] = {
-            "ticker": ticker,
-            "events": matched_events,
-            "match_reason": match_reason,
-        }
-
-        stock_contexts[ticker["symbol"]]["item"] = item
-
-    items = [context["item"] for context in stock_contexts.values()]
-    priority_order = {"high": 0, "medium": 1, "low": 2}
-    items.sort(key=lambda value: (priority_order.get(value["priority"], 9), value["symbol"]))
-    return items, stock_contexts
+def confidence(has_official: bool, has_multi_source: bool, evidence_count: int) -> str:
+    if not (has_official or has_multi_source):
+        return "low"
+    if has_official and has_multi_source and evidence_count >= 2:
+        return "high"
+    return "medium"
 
 
-def build_empty_payload(hours: int, universe: dict[str, dict[str, Any]], reason: str) -> dict[str, Any]:
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "generated_at": utc_now_iso(),
-        "disclaimer": DISCLAIMER,
-        "source_limits": {
-            "allowed_reads": ["local SQLite", "universe.csv", "theme_map.json", "source_rank.json"],
-            "brokerage_access": False,
-            "auto_trading": False,
-            "external_research_fetch": False,
-        },
-        "time_window_hours": hours,
-        "universe_scope": {
-            "total_symbols": len(universe),
-            "domestic_symbols": sum(1 for ticker in universe.values() if ticker.get("is_domestic")),
-            "domestic_only": True,
-        },
-        "market_research": {
-            "summary": reason,
-            "industries": [],
-            "stocks": [],
-        },
-        "risk_review": {
-            "generated_at": utc_now_iso(),
-            "scope": "current_watchlist",
-            "risk_stocks": [],
-            "disclaimer": DISCLAIMER,
-        },
-        "notification": {
-            "push_priority_filter": ["high", "medium"],
-            "pushable_count": 0,
-            "sent_channels": [],
-        },
-    }
+def priority_from_event(event: dict[str, Any], has_official: bool, has_multi_source: bool) -> str:
+    priority = str(event.get("priority") or "low").casefold()
+    if priority == "high" and not (has_official or has_multi_source):
+        return "medium"
+    return priority if priority in {"high", "medium", "low"} else "low"
 
 
-def run_analysis(
-    db_path: str | Path = DB_PATH,
-    universe_path: str | Path = ROOT_DIR / "universe.csv",
-    theme_map_path: str | Path = ROOT_DIR / "theme_map.json",
-    source_rank_path: str | Path = ROOT_DIR / "source_rank.json",
-    hours: int = 24,
-    limit: int = 200,
-    send: bool = False,
-) -> dict[str, Any]:
-    universe = load_universe(universe_path)
-    theme_map = load_json_object(theme_map_path, {})
-    source_rank = load_json_object(source_rank_path, DEFAULT_SOURCE_RANK)
+def build_payload(events: list[dict[str, Any]], evidence_map: dict[int, tuple[list[dict[str, Any]], bool, bool]], universe: dict[str, dict[str, Any]], theme_map: dict[str, Any], hours: int) -> dict[str, Any]:
+    industries_out: dict[str, dict[str, Any]] = {}
+    stocks_out: dict[str, dict[str, Any]] = {}
 
-    conn = connect_readonly(db_path)
-    if conn is None:
-        payload = build_empty_payload(hours, universe, "SQLite 数据库不存在，未生成关注清单。")
-        payload = sanitize_trading_language(payload)
-        assert_valid_agent_output(payload, set(universe))
-        return payload
+    for event in events:
+        event_id = int(event.get("id"))
+        evidence, has_official, has_multi_source = evidence_map[event_id]
+        themes = event_themes(event, theme_map)
+        industries = event_industries(event, theme_map)
+        event_priority = priority_from_event(event, has_official, has_multi_source)
+        event_confidence = confidence(has_official, has_multi_source, len(evidence))
+        risks = risk_hints(event, theme_map, themes)
 
-    try:
-        raw_events = fetch_recent_events(conn, hours, limit)
-        events = [normalize_event(conn, event, theme_map, source_rank) for event in raw_events]
-    finally:
-        conn.close()
+        for industry in industries:
+            current = industries_out.setdefault(
+                industry,
+                {
+                    "industry": industry,
+                    "priority": event_priority,
+                    "confidence": event_confidence,
+                    "reason": str(event.get("trigger_reason") or event.get("title") or ""),
+                    "matched_event_ids": [],
+                    "evidence_sources": [],
+                    "risks": [],
+                    "manual_checks": ["核对官方公告或权威媒体是否有后续更新。", "核对事件影响的是需求、成本、供给还是估值预期。"],
+                    "verification": {"has_official_announcement": False, "has_multi_source": False},
+                },
+            )
+            current["matched_event_ids"].append(event_id)
+            current["evidence_sources"].extend(evidence)
+            current["risks"].extend(risks)
+            current["verification"]["has_official_announcement"] = current["verification"]["has_official_announcement"] or has_official
+            current["verification"]["has_multi_source"] = current["verification"]["has_multi_source"] or has_multi_source
+            if current["priority"] != "high":
+                current["priority"] = event_priority
 
-    if not events:
-        payload = build_empty_payload(hours, universe, "最近时间窗口内没有已过滤事件。")
-        payload = sanitize_trading_language(payload)
-        assert_valid_agent_output(payload, set(universe))
-        return payload
+        for ticker in universe.values():
+            if not ticker.get("is_domestic"):
+                continue
+            reason = ticker_match_reason(ticker, event, industries, themes)
+            if not reason:
+                continue
+            current = stocks_out.setdefault(
+                ticker["symbol"],
+                {
+                    "symbol": ticker["symbol"],
+                    "name": ticker.get("name", ""),
+                    "exchange": ticker.get("exchange", ""),
+                    "industry": ticker.get("industry", ""),
+                    "priority": event_priority,
+                    "confidence": event_confidence,
+                    "match_reason": reason,
+                    "related_reason": reason,
+                    "matched_event_ids": [],
+                    "evidence_sources": [],
+                    "risks": [],
+                    "manual_checks": [
+                        "核对该公司是否直接出现在公告、新闻正文或权威来源中。",
+                        "核对主营业务、客户结构、供应链与事件主题是否确有关系。",
+                        "核对是否已有官方公告或两家以上独立来源交叉验证。",
+                    ],
+                    "verification": {"has_official_announcement": False, "has_multi_source": False},
+                },
+            )
+            current["matched_event_ids"].append(event_id)
+            current["evidence_sources"].extend(evidence)
+            current["risks"].extend(risks)
+            current["verification"]["has_official_announcement"] = current["verification"]["has_official_announcement"] or has_official
+            current["verification"]["has_multi_source"] = current["verification"]["has_multi_source"] or has_multi_source
+            if current["priority"] != "high":
+                current["priority"] = event_priority
 
-    industry_items = build_industry_items(events, theme_map)
-    stock_items, stock_contexts = build_stock_items(events, universe, theme_map)
-    risk_review = build_risk_review(stock_contexts)
+    for item in list(industries_out.values()) + list(stocks_out.values()):
+        item["matched_event_ids"] = list(dict.fromkeys(item["matched_event_ids"]))
+        item["evidence_sources"] = dedupe_evidence(item["evidence_sources"])
+        item["risks"] = unique(item["risks"], default="证据仍需人工核查。", limit=6)
+        verified = item["verification"]["has_official_announcement"] or item["verification"]["has_multi_source"]
+        item["confidence"] = confidence(item["verification"]["has_official_announcement"], item["verification"]["has_multi_source"], len(item["evidence_sources"]))
+        if item["priority"] == "high" and not verified:
+            item["priority"] = "medium"
 
     payload = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": utc_now_iso(),
         "disclaimer": DISCLAIMER,
         "source_limits": {
-            "allowed_reads": ["local SQLite", "universe.csv", "theme_map.json", "source_rank.json"],
+            "allowed_reads": ["local SQLite", "latest_news_alerts.json", "universe.csv", "theme_map.json"],
             "brokerage_access": False,
             "auto_trading": False,
-            "external_research_fetch": False,
+            "llm_optional": True,
         },
         "time_window_hours": hours,
-        "universe_scope": {
-            "total_symbols": len(universe),
-            "domestic_symbols": sum(1 for ticker in universe.values() if ticker.get("is_domestic")),
-            "domestic_only": True,
-        },
+        "analyzed_event_ids": [int(event.get("id")) for event in events],
         "market_research": {
-            "summary": f"基于最近 {hours} 小时本地 SQLite 中的已过滤事件生成。",
-            "industries": industry_items,
-            "stocks": stock_items,
+            "summary": f"基于本地规则过滤和打分后的 {len(events)} 个中高优先级事件生成。",
+            "industries": sorted(industries_out.values(), key=lambda item: (item["priority"] != "high", item["industry"])),
+            "stocks": sorted(stocks_out.values(), key=lambda item: (item["priority"] != "high", item["symbol"])),
         },
-        "risk_review": risk_review,
         "notification": {
             "push_priority_filter": ["high", "medium"],
-            "pushable_count": 0,
+            "pushable_count": sum(1 for item in list(industries_out.values()) + list(stocks_out.values()) if item.get("priority") in PUSH_PRIORITIES),
             "sent_channels": [],
         },
     }
-    payload["notification"]["pushable_count"] = len(collect_pushable_items(payload))
-    payload = sanitize_trading_language(payload)
+    payload = sanitize_payload(payload)
+    payload["risk_review"] = review_payload(payload)
+    return payload
 
-    assert_valid_agent_output(payload, set(universe))
 
-    if send:
-        from notify import send_agent_result
+def dedupe_evidence(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in evidence:
+        url = str(item.get("url") or "")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        result.append(item)
+        if len(result) >= 8:
+            break
+    return result
 
-        payload["notification"]["sent_channels"] = send_agent_result(payload)
+
+def compact_events_for_llm(events: list[dict[str, Any]], evidence_map: dict[int, tuple[list[dict[str, Any]], bool, bool]]) -> list[dict[str, Any]]:
+    compact: list[dict[str, Any]] = []
+    for event in events[:20]:
+        event_id = int(event.get("id"))
+        evidence, has_official, has_multi_source = evidence_map[event_id]
+        compact.append(
+            {
+                "id": event_id,
+                "event_type": event.get("event_type"),
+                "priority": event.get("priority"),
+                "score": event.get("score"),
+                "title": event.get("title"),
+                "summary": event.get("summary"),
+                "trigger_reason": event.get("trigger_reason"),
+                "risks": event.get("risks"),
+                "related_industries": parse_json_list(event.get("related_industries")),
+                "related_tickers": parse_json_list(event.get("related_tickers")),
+                "evidence_sources": evidence[:6],
+                "verification": {
+                    "has_official_announcement": has_official,
+                    "has_multi_source": has_multi_source,
+                },
+            }
+        )
+    return compact
+
+
+def llm_system_prompt() -> str:
+    prompt_path = ROOT_DIR / "prompts" / "market_research_agent.md"
+    try:
+        base_prompt = prompt_path.read_text(encoding="utf-8")
+    except OSError:
+        base_prompt = "你是受限制的投资信息研究 Agent。"
+    return (
+        base_prompt
+        + "\n\n"
+        + "你现在是可选 LLM 增强层，只能基于用户提供的 JSON 上下文分析。"
+        + "不要联网，不要补充未提供的信息，不要新增股票。"
+        + "必须返回 JSON 对象，格式为："
+        + '{"summary":"...","industries":[{"industry":"...","reason":"...","risks":["..."],"manual_checks":["..."]}],'
+        + '"stocks":[{"symbol":"...","match_reason":"...","risks":["..."],"manual_checks":["..."],"confidence":"low|medium|high"}]}'
+        + "。如果证据不足必须 confidence=low；没有官方公告或多来源验证不能 high confidence。"
+    )
+
+
+def llm_user_payload(
+    payload: dict[str, Any],
+    events: list[dict[str, Any]],
+    evidence_map: dict[int, tuple[list[dict[str, Any]], bool, bool]],
+    universe: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    candidate_symbols = [stock.get("symbol") for stock in payload.get("market_research", {}).get("stocks", []) if isinstance(stock, dict)]
+    return {
+        "task": "refine_market_research_json_without_adding_symbols",
+        "disclaimer": DISCLAIMER,
+        "candidate_symbols": candidate_symbols,
+        "candidate_universe_rows": [
+            {
+                "symbol": ticker["symbol"],
+                "name": ticker.get("name", ""),
+                "exchange": ticker.get("exchange", ""),
+                "industry": ticker.get("industry", ""),
+                "theme": ticker.get("theme", ""),
+            }
+            for ticker in universe.values()
+            if ticker.get("symbol") in candidate_symbols
+        ],
+        "events": compact_events_for_llm(events, evidence_map),
+        "rule_payload": {
+            "summary": payload.get("market_research", {}).get("summary", ""),
+            "industries": payload.get("market_research", {}).get("industries", [])[:10],
+            "stocks": payload.get("market_research", {}).get("stocks", [])[:20],
+        },
+    }
+
+
+def merge_llm_result(payload: dict[str, Any], llm_result: dict[str, Any]) -> dict[str, Any]:
+    market = payload.setdefault("market_research", {})
+    if isinstance(llm_result.get("summary"), str) and llm_result["summary"].strip():
+        market["summary"] = llm_result["summary"].strip()
+
+    industries_by_name = {
+        str(item.get("industry")): item
+        for item in market.get("industries", [])
+        if isinstance(item, dict) and item.get("industry")
+    }
+    for item in llm_result.get("industries", []):
+        if not isinstance(item, dict):
+            continue
+        target = industries_by_name.get(str(item.get("industry")))
+        if not target:
+            continue
+        if isinstance(item.get("reason"), str) and item["reason"].strip():
+            target["reason"] = item["reason"].strip()
+        if isinstance(item.get("risks"), list) and item["risks"]:
+            target["risks"] = unique([*target.get("risks", []), *[str(value) for value in item["risks"]]], limit=6)
+        if isinstance(item.get("manual_checks"), list) and item["manual_checks"]:
+            target["manual_checks"] = unique([*target.get("manual_checks", []), *[str(value) for value in item["manual_checks"]]], limit=6)
+
+    stocks_by_symbol = {
+        str(item.get("symbol")): item
+        for item in market.get("stocks", [])
+        if isinstance(item, dict) and item.get("symbol")
+    }
+    for item in llm_result.get("stocks", []):
+        if not isinstance(item, dict):
+            continue
+        target = stocks_by_symbol.get(str(item.get("symbol")))
+        if not target:
+            continue
+        if isinstance(item.get("match_reason"), str) and item["match_reason"].strip():
+            target["match_reason"] = item["match_reason"].strip()
+            target["related_reason"] = item["match_reason"].strip()
+        if isinstance(item.get("risks"), list) and item["risks"]:
+            target["risks"] = unique([*target.get("risks", []), *[str(value) for value in item["risks"]]], limit=6)
+        if isinstance(item.get("manual_checks"), list) and item["manual_checks"]:
+            target["manual_checks"] = unique([*target.get("manual_checks", []), *[str(value) for value in item["manual_checks"]]], limit=6)
+        requested_confidence = str(item.get("confidence") or "").casefold()
+        verification = target.get("verification", {})
+        verified = isinstance(verification, dict) and (
+            verification.get("has_official_announcement") or verification.get("has_multi_source")
+        )
+        if requested_confidence in {"low", "medium", "high"}:
+            target["confidence"] = "medium" if requested_confidence == "high" and not verified else requested_confidence
+    return payload
+
+
+def maybe_apply_llm_enhancement(
+    payload: dict[str, Any],
+    events: list[dict[str, Any]],
+    evidence_map: dict[int, tuple[list[dict[str, Any]], bool, bool]],
+    universe: dict[str, dict[str, Any]],
+    use_llm: bool | None,
+) -> dict[str, Any]:
+    config = load_llm_config()
+    enabled = config.enabled if use_llm is None else use_llm
+    payload["llm_analysis"] = {
+        "enabled": bool(enabled),
+        "model": config.model if enabled else "",
+        "status": "disabled",
+        "error": "",
+    }
+    if not enabled:
+        return payload
+    try:
+        llm_result = chat_json(llm_system_prompt(), llm_user_payload(payload, events, evidence_map, universe), config)
+        payload = merge_llm_result(payload, llm_result)
+        payload["llm_analysis"]["status"] = "used"
+    except LLMClientError as exc:
+        payload["llm_analysis"]["status"] = "failed"
+        payload["llm_analysis"]["error"] = str(exc)[:300]
+    return payload
+
+
+def build_empty_payload(reason: str, hours: int) -> dict[str, Any]:
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": utc_now_iso(),
+        "disclaimer": DISCLAIMER,
+        "source_limits": {
+            "allowed_reads": ["local SQLite", "latest_news_alerts.json", "universe.csv", "theme_map.json"],
+            "brokerage_access": False,
+            "auto_trading": False,
+            "llm_optional": True,
+        },
+        "time_window_hours": hours,
+        "analyzed_event_ids": [],
+        "market_research": {"summary": reason, "industries": [], "stocks": []},
+        "notification": {"push_priority_filter": ["high", "medium"], "pushable_count": 0, "sent_channels": []},
+        "llm_analysis": {"enabled": False, "model": "", "status": "disabled", "error": ""},
+    }
+    payload["risk_review"] = review_payload(payload)
+    return payload
+
+
+def run_analysis(
+    db_path: str | Path = DB_PATH,
+    alerts_path: str | Path = LATEST_ALERTS_PATH,
+    universe_path: str | Path = ROOT_DIR / "universe.csv",
+    theme_map_path: str | Path = ROOT_DIR / "theme_map.json",
+    event_id: int | None = None,
+    hours: int = 24,
+    limit: int = 50,
+    source_rank_path: str | Path | None = None,
+    send: bool = False,
+    use_llm: bool | None = None,
+) -> dict[str, Any]:
+    del source_rank_path, send
+    universe = load_universe(universe_path)
+    theme_map = load_json_object(theme_map_path, {})
+    alerts = load_latest_alerts(alerts_path)
+
+    conn = connect_readonly(db_path)
+    if conn is None:
+        return build_empty_payload("SQLite 数据库不存在，无法分析。", hours)
+
+    try:
+        ids = candidate_event_ids(alerts, event_id, limit)
+        events = [event for event_id_value in ids if (event := fetch_event(conn, event_id_value))]
+        if not events and event_id is None:
+            events = fetch_recent_priority_events(conn, hours, limit)
+        if not events:
+            return build_empty_payload("没有可分析的中高优先级事件。", hours)
+        evidence_map = {int(event["id"]): evidence_for_event(conn, event) for event in events}
+        payload = build_payload(events, evidence_map, universe, theme_map, hours)
+        payload = maybe_apply_llm_enhancement(payload, events, evidence_map, universe, use_llm)
+        payload = sanitize_payload(payload)
+        payload["risk_review"] = review_payload(payload)
+    finally:
+        conn.close()
+
+    assert_valid_analysis_payload(payload, set(universe))
     return payload
 
 
@@ -666,15 +672,28 @@ def main() -> int:
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    load_dotenv(ROOT_DIR / ".env")
     args = parse_args()
+    use_llm: bool | None
+    if args.llm and args.no_llm:
+        raise SystemExit("--llm 和 --no-llm 不能同时使用")
+    if args.llm:
+        use_llm = True
+    elif args.no_llm:
+        use_llm = False
+    else:
+        use_llm = None
     payload = run_analysis(
         db_path=args.db,
+        alerts_path=args.alerts,
         universe_path=args.universe,
         theme_map_path=args.theme_map,
-        source_rank_path=args.source_rank,
+        event_id=args.event_id,
         hours=args.hours,
         limit=args.limit,
+        source_rank_path=args.source_rank,
         send=args.send,
+        use_llm=use_llm,
     )
     output = json.dumps(payload, ensure_ascii=False, indent=2)
     if args.output:

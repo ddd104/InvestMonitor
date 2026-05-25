@@ -11,8 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import db
+from agent_flow import compact_payload_for_telegram
 from analysis_agent import run_analysis
-from common import json_dumps, utc_now_iso
+from command_handlers import classify_natural_language
+from common import DISCLAIMER, json_dumps, utc_now_iso
 from notify import filter_payload_by_priority
 from schemas import assert_valid_agent_output, validate_agent_output
 
@@ -219,6 +221,65 @@ class AgentOutputSchemaTest(unittest.TestCase):
         self.assertEqual(filtered["market_research"]["industries"], [])
         self.assertEqual(filtered["market_research"]["stocks"], [])
         self.assertEqual(filtered["risk_review"]["risk_stocks"], [])
+
+    def test_agent_flow_compacts_telegram_payload_under_limit(self) -> None:
+        payload = {
+            "schema_version": "2.0",
+            "generated_at": utc_now_iso(),
+            "disclaimer": DISCLAIMER,
+            "analyzed_event_ids": list(range(50)),
+            "market_research": {
+                "summary": "summary " * 500,
+                "industries": [
+                    {
+                        "industry": "AI",
+                        "priority": "medium",
+                        "confidence": "low",
+                        "reason": "reason " * 200,
+                        "risks": ["risk " * 100 for _ in range(5)],
+                        "manual_checks": ["check " * 100 for _ in range(5)],
+                        "evidence_sources": [
+                            {"source": "source", "url": "https://example.com/" + "x" * 500, "is_official": False}
+                            for _ in range(5)
+                        ],
+                    }
+                    for _ in range(8)
+                ],
+                "stocks": [
+                    {
+                        "symbol": f"00000{index}",
+                        "name": "Test",
+                        "priority": "medium",
+                        "confidence": "low",
+                        "match_reason": "match " * 200,
+                        "risks": ["risk " * 100 for _ in range(5)],
+                        "manual_checks": ["check " * 100 for _ in range(5)],
+                        "evidence_sources": [
+                            {"source": "source", "url": "https://example.com/" + "x" * 500, "is_official": False}
+                            for _ in range(5)
+                        ],
+                    }
+                    for index in range(20)
+                ],
+            },
+            "risk_review": {"passed": True, "checks": {}, "issues": ["issue " * 100 for _ in range(5)]},
+            "llm_analysis": {"enabled": True, "model": "test-model", "status": "used", "error": ""},
+        }
+
+        text = compact_payload_for_telegram(payload)
+        compact = json.loads(text)
+
+        self.assertLessEqual(len(text), 3600)
+        self.assertEqual(compact["免责声明"], DISCLAIMER)
+        self.assertIn("市场研究", compact)
+        self.assertIn("股票", compact["市场研究"])
+
+    def test_chinese_natural_language_is_classified(self) -> None:
+        self.assertEqual(classify_natural_language("根据最新的新闻，分析当前形势"), "analyze_latest")
+        self.assertEqual(classify_natural_language("扫描最新新闻和公告"), "scan")
+        self.assertEqual(classify_natural_language("查看最近事件"), "latest")
+        self.assertEqual(classify_natural_language("添加关键词 国产算力"), "add_keyword")
+        self.assertEqual(classify_natural_language("根据最新新闻推荐AI板块可关注股票"), "analyze_latest")
 
 
 if __name__ == "__main__":
