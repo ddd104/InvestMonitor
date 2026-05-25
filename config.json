@@ -1,0 +1,267 @@
+{
+  "rss_sources": [
+    {
+      "name": "BBC Business",
+      "url": "https://feeds.bbci.co.uk/news/business/rss.xml"
+    }
+  ],
+  "global_news_rss_sources": [
+    {
+      "name": "BBC Technology",
+      "url": "https://feeds.bbci.co.uk/news/technology/rss.xml"
+    },
+    {
+      "name": "BBC World",
+      "url": "https://feeds.bbci.co.uk/news/world/rss.xml"
+    }
+  ],
+  "global_news_queries": [
+    {
+      "name": "AI chips export controls",
+      "query": "\"AI chip\" OR semiconductor export control",
+      "timespan": "24h",
+      "max_records": 20
+    },
+    {
+      "name": "global inflation rates",
+      "query": "inflation OR central bank OR rate cut",
+      "timespan": "24h",
+      "max_records": 20
+    },
+    {
+      "name": "energy supply shock",
+      "query": "oil OR gas OR energy shock OR OPEC",
+      "timespan": "24h",
+      "max_records": 20
+    }
+  ],
+  "gdelt": {
+    "enabled": true,
+    "timespan": "24h",
+    "max_records": 20
+  },
+  "newsapi": {
+    "enabled": false
+  },
+  "finnhub": {
+    "enabled": false
+  },
+  "alpha_vantage": {
+    "enabled": false
+  },
+  "keywords": [
+    "interest rate",
+    "inflation",
+    "earnings",
+    "AI"
+  ],
+  "watchlist": [
+    {
+      "symbol": "AAPL",
+      "name": "Apple",
+      "aliases": [
+        "苹果"
+      ]
+    },
+    {
+      "symbol": "TSLA",
+      "name": "Tesla",
+      "aliases": [
+        "特斯拉"
+      ]
+    }
+  ],
+  "price_thresholds": {},
+  "announcement_sources": [],
+  "sec_edgar": {
+    "enabled": false
+  },
+  "cninfo": {
+    "enabled": false
+  },
+  "tushare": {
+    "enabled": false
+  },
+  "hkexnews": {
+    "enabled": false
+  },
+  "macro_watch": {
+    "variables": [
+      "interest_rate",
+      "inflation",
+      "us_dollar_index",
+      "treasury_yield",
+      "energy_price",
+      "employment",
+      "gdp"
+    ],
+    "fred": {
+      "enabled": false,
+      "series": [
+        "FEDFUNDS",
+        "CPIAUCSL",
+        "DGS10"
+      ]
+    },
+    "world_bank": {
+      "enabled": false,
+      "indicators": [
+        "NY.GDP.MKTP.CD"
+      ]
+    },
+    "eia": {
+      "enabled": false,
+      "series": []
+    }
+  },
+  "event_keywords": {
+    "mega_order": [
+      "major contract",
+      "large order",
+      "中标",
+      "重大合同",
+      "订单"
+    ],
+    "government_policy": [
+      "policy",
+      "regulation",
+      "subsidy",
+      "tariff",
+      "政策",
+      "补贴",
+      "关税"
+    ],
+    "export_control": [
+      "export control",
+      "sanction",
+      "blacklist",
+      "entity list",
+      "出口管制",
+      "制裁"
+    ],
+    "rate_cut": [
+      "rate cut",
+      "lower rates",
+      "降息"
+    ],
+    "inflation": [
+      "inflation",
+      "cpi",
+      "ppi",
+      "通胀"
+    ],
+    "earnings": [
+      "earnings",
+      "revenue",
+      "profit",
+      "guidance",
+      "业绩",
+      "财报",
+      "业绩预告"
+    ],
+    "merger_acquisition": [
+      "merger",
+      "acquisition",
+      "takeover",
+      "并购",
+      "收购"
+    ],
+    "regulatory_risk": [
+      "probe",
+      "investigation",
+      "fine",
+      "penalty",
+      "lawsuit",
+      "监管",
+      "处罚",
+      "诉讼"
+    ],
+    "technology_breakthrough": [
+      "breakthrough",
+      "launches",
+      "new chip",
+      "ai model",
+      "突破",
+      "发布",
+      "新技术"
+    ],
+    "supply_chain_shortage": [
+      "shortage",
+      "supply chain",
+      "disruption",
+      "短缺",
+      "供应链"
+    ],
+    "defense_contract": [
+      "defense contract",
+      "pentagon",
+      "military contract",
+      "国防",
+      "军工"
+    ],
+    "energy_shock": [
+      "oil shock",
+      "gas price",
+      "crude",
+      "opec",
+      "能源",
+      "原油",
+      "天然气"
+    ],
+    "commodity_move": [
+      "copper",
+      "lithium",
+      "gold",
+      "commodity",
+      "大宗商品",
+      "铜",
+      "锂",
+      "黄金"
+    ]
+  },
+  "theme_map_path": "theme_map.json",
+  "universe_path": "universe.csv",
+  "scoring": {
+    "priority_thresholds": {
+      "high": 75,
+      "medium": 45
+    },
+    "event_importance": {
+      "mega_order": 88,
+      "government_policy": 82,
+      "export_control": 86,
+      "rate_cut": 80,
+      "inflation": 78,
+      "earnings": 70,
+      "merger_acquisition": 76,
+      "regulatory_risk": 82,
+      "technology_breakthrough": 72,
+      "supply_chain_shortage": 74,
+      "defense_contract": 80,
+      "energy_shock": 84,
+      "commodity_move": 68
+    },
+    "source_credibility": {
+      "sec.gov": 100,
+      "hkexnews.hk": 95,
+      "cninfo.com.cn": 92,
+      "reuters.com": 90,
+      "apnews.com": 86,
+      "bbc.co.uk": 82,
+      "bloomberg.com": 88,
+      "wsj.com": 86,
+      "ft.com": 86
+    }
+  },
+  "schedules": {
+    "news_scout_minutes": 30,
+    "announcements_minutes": 60,
+    "medium_summary_hours": 4,
+    "daily_report_times": [
+      "08:30",
+      "20:30"
+    ]
+  },
+  "max_items_per_source": 30,
+  "request_timeout_seconds": 15
+}

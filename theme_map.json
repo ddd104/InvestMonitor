@@ -1,0 +1,214 @@
+{
+  "events": {
+    "mega_order": {
+      "industries": [
+        "Industrial Automation",
+        "Cloud Infrastructure",
+        "Semiconductors"
+      ],
+      "themes": [
+        "ai_infrastructure",
+        "semiconductor_equipment"
+      ],
+      "risk": "订单金额、交付周期和利润率需要以公司公告或监管文件为准"
+    },
+    "government_policy": {
+      "industries": [
+        "Clean Energy",
+        "Semiconductors",
+        "Defense"
+      ],
+      "themes": [
+        "policy_sensitive"
+      ],
+      "risk": "政策落地节奏、补贴范围和执行细则可能变化"
+    },
+    "export_control": {
+      "industries": [
+        "Semiconductors",
+        "AI Infrastructure",
+        "Cloud Infrastructure"
+      ],
+      "themes": [
+        "semiconductor_equipment",
+        "ai_infrastructure"
+      ],
+      "risk": "出口限制可能影响供应、订单确认和客户结构"
+    },
+    "rate_cut": {
+      "industries": [
+        "Banks",
+        "Real Estate",
+        "Growth Technology"
+      ],
+      "themes": [
+        "macro_rate_sensitive"
+      ],
+      "risk": "利率路径仍取决于通胀和就业数据"
+    },
+    "inflation": {
+      "industries": [
+        "Consumer Staples",
+        "Retail",
+        "Commodities"
+      ],
+      "themes": [
+        "macro_inflation"
+      ],
+      "risk": "通胀数据可能影响估值、成本和需求预期"
+    },
+    "earnings": {
+      "industries": [
+        "All"
+      ],
+      "themes": [
+        "earnings_cycle"
+      ],
+      "risk": "业绩口径和一次性项目需要进一步核验"
+    },
+    "merger_acquisition": {
+      "industries": [
+        "Technology",
+        "Healthcare",
+        "Industrials"
+      ],
+      "themes": [
+        "corporate_action"
+      ],
+      "risk": "并购交易存在审批、估值和整合不确定性"
+    },
+    "regulatory_risk": {
+      "industries": [
+        "Financials",
+        "Platform Economy",
+        "Healthcare"
+      ],
+      "themes": [
+        "regulatory_sensitive"
+      ],
+      "risk": "监管事项可能影响业务资格、罚款和声誉"
+    },
+    "technology_breakthrough": {
+      "industries": [
+        "Artificial Intelligence",
+        "Semiconductors",
+        "Software"
+      ],
+      "themes": [
+        "ai_infrastructure",
+        "software_platforms"
+      ],
+      "risk": "技术发布不等于商业化成功，需要跟踪客户采用和收入确认"
+    },
+    "supply_chain_shortage": {
+      "industries": [
+        "Semiconductors",
+        "Automotive",
+        "Electronics"
+      ],
+      "themes": [
+        "supply_chain"
+      ],
+      "risk": "短缺程度、持续时间和替代供应仍需跟踪"
+    },
+    "defense_contract": {
+      "industries": [
+        "Defense",
+        "Aerospace",
+        "Cybersecurity"
+      ],
+      "themes": [
+        "defense"
+      ],
+      "risk": "合同拨款、执行进度和分包比例需要核验"
+    },
+    "energy_shock": {
+      "industries": [
+        "Energy",
+        "Airlines",
+        "Chemicals",
+        "Logistics"
+      ],
+      "themes": [
+        "energy"
+      ],
+      "risk": "能源价格波动可能同时影响收入端和成本端"
+    },
+    "commodity_move": {
+      "industries": [
+        "Mining",
+        "Battery Materials",
+        "Manufacturing"
+      ],
+      "themes": [
+        "commodities"
+      ],
+      "risk": "大宗商品价格受库存、汇率和地缘因素共同影响"
+    }
+  },
+  "themes": {
+    "ai_infrastructure": {
+      "keywords": [
+        "AI",
+        "GPU",
+        "data center",
+        "accelerator",
+        "人工智能",
+        "算力"
+      ],
+      "industries": [
+        "Artificial Intelligence",
+        "Cloud Infrastructure",
+        "Semiconductors"
+      ],
+      "risk": "AI 基础设施需求可能受资本开支节奏影响"
+    },
+    "semiconductor_equipment": {
+      "keywords": [
+        "semiconductor",
+        "chip",
+        "lithography",
+        "wafer",
+        "半导体",
+        "芯片",
+        "光刻"
+      ],
+      "industries": [
+        "Semiconductors",
+        "Semiconductor Equipment"
+      ],
+      "risk": "半导体周期和贸易限制会影响订单能见度"
+    },
+    "energy": {
+      "keywords": [
+        "oil",
+        "gas",
+        "crude",
+        "lng",
+        "原油",
+        "天然气"
+      ],
+      "industries": [
+        "Energy",
+        "Chemicals",
+        "Logistics"
+      ],
+      "risk": "能源价格高度受地缘和库存数据影响"
+    },
+    "defense": {
+      "keywords": [
+        "defense",
+        "missile",
+        "aerospace",
+        "military",
+        "国防",
+        "军工"
+      ],
+      "industries": [
+        "Defense",
+        "Aerospace"
+      ],
+      "risk": "国防订单可能存在预算和交付周期不确定性"
+    }
+  }
+}
