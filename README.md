@@ -210,6 +210,51 @@ schtasks /Delete /TN "InvestMonitor NewsScout" /F
 
 去重使用 SQLite 和 `state.json`，会记录已处理 URL、标题 hash、事件 hash。同一事件被多来源报道时会合并到同一个事件，减少重复刷屏。
 
+## 受限制分析 Agent
+
+新增的 `analysis_agent.py` 会在新闻、公告和宏观事件已经采集并经过规则过滤后，再从本地 SQLite 读取事件，生成结构化 JSON：
+
+- 可关注行业清单
+- 国内可关注股票清单，股票只能来自 `universe.csv`
+- 当前关注股票中的风险股票与风险等级
+- 每个股票的匹配原因、证据链接、风险和人工核查项
+
+运行分析但不发送通知：
+
+```bat
+python analysis_agent.py --hours 24 --output reports\analysis_agent_latest.json
+```
+
+运行分析并发送通知：
+
+```bat
+python analysis_agent.py --hours 24 --send --output reports\analysis_agent_latest.json
+```
+
+单独查看风险复核 JSON：
+
+```bat
+python risk_review_agent.py --hours 24
+```
+
+`analysis_agent.py` 的输入边界是只读的：本地 SQLite、`universe.csv`、`theme_map.json`、`source_rank.json`。它不读取 `.env`，不接入券商，不访问交易 API，不读取密码、验证码或交易 PIN，也不会自动下单。
+
+分析结果必须通过 `schemas.py` 校验：
+
+- 输出必须是结构化 JSON。
+- 必须包含 `仅信息提醒，不是买卖建议，不自动交易。`
+- 证据不足时 `confidence=low`。
+- 没有官方公告或多来源验证时，不能标记 `priority=high`。
+- 不允许输出交易指令、目标价格或持仓比例。
+
+通知发送由 `notify.py` 做二次过滤，只会推送 `priority` 为 `high` 或 `medium` 的结果，`low` 结果仅保留在本地 JSON 中。
+
+运行测试：
+
+```bat
+python -m unittest discover -s tests
+```
+
 ## 免责声明
 
 本项目是本地信息提醒工具，不是自动交易系统。它不会接入券商，不会读取交易密码、验证码、交易 PIN，不会自动下单，也不会输出交易指令。

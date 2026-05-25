@@ -1,0 +1,27 @@
+{
+  "default_rank": 55,
+  "official_domains": [
+    "cninfo.com.cn",
+    "sse.com.cn",
+    "szse.cn",
+    "bse.cn",
+    "hkexnews.hk",
+    "sec.gov"
+  ],
+  "official_sources": [
+    "巨潮资讯",
+    "上海证券交易所",
+    "深圳证券交易所",
+    "北京证券交易所",
+    "港交所",
+    "SEC"
+  ],
+  "trusted_domains": {
+    "reuters.com": 90,
+    "apnews.com": 86,
+    "bbc.co.uk": 82,
+    "bloomberg.com": 88,
+    "wsj.com": 86,
+    "ft.com": 86
+  }
+}

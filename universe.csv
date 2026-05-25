@@ -1,5 +1,4 @@
 symbol,name,exchange,industry,theme,aliases,keywords
-AAPL,Apple,NASDAQ,Consumer Electronics,ai_infrastructure;software_platforms,苹果,iphone;ai;services
 MSFT,Microsoft,NASDAQ,Cloud Infrastructure,ai_infrastructure;software_platforms,微软,azure;openai;cloud
 NVDA,NVIDIA,NASDAQ,Semiconductors,ai_infrastructure;semiconductor_equipment,英伟达,gpu;ai chip;accelerator
 TSLA,Tesla,NASDAQ,Automotive,supply_chain;energy,特斯拉,ev;battery;autonomous
